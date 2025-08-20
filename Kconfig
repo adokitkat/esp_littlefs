@@ -7,6 +7,14 @@ menu "LittleFS"
             Toggle SD card support
             This requires IDF v5+ as older ESP-IDF do not support SD card erase.
 
+    config LITTLEFS_BDL_SUPPORT
+        bool "Block Device Layer support (requires ESP-IDF v6+)"
+        default n
+        depends on LITTLEFS_SDMMC_SUPPORT
+        help
+            Toggle Block Device Layer support.
+            This requires IDF v6+ as older ESP-IDF do not support BDL.
+
     config LITTLEFS_MAX_PARTITIONS
         int "Maximum Number of Partitions"
         default 3

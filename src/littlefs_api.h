@@ -15,6 +15,10 @@
 #include <sdmmc_cmd.h>
 #endif
 
+#if CONFIG_LITTLEFS_BDL_SUPPORT
+#include "esp_blockdev.h"
+#endif
+
 #ifdef __cplusplus
 extern "C" {
 #endif
@@ -66,7 +70,9 @@ typedef struct {
     lfs_t *fs;                                /*!< Handle to the underlying littlefs */
     SemaphoreHandle_t lock;                   /*!< FS lock */
 
-#ifdef CONFIG_LITTLEFS_SDMMC_SUPPORT
+#if CONFIG_LITTLEFS_SDMMC_SUPPORT && CONFIG_LITTLEFS_BDL_SUPPORT
+    esp_blockdev_handle_t bdl;                /*!< The blockd device layer driver handle on which littlefs is located */
+#elif CONFIG_LITTLEFS_SDMMC_SUPPORT
     sdmmc_card_t *sdcard;                     /*!< The SD card driver handle on which littlefs is located */
 #endif
 

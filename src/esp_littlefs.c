@@ -134,7 +134,9 @@ static esp_err_t esp_littlefs_by_label(const char* label, int * index);
 static esp_err_t esp_littlefs_by_partition(const esp_partition_t* part, int*index);
 static int esp_littlefs_file_sync(esp_littlefs_t *efs, vfs_littlefs_file_t *file);
 
-#ifdef CONFIG_LITTLEFS_SDMMC_SUPPORT
+#ifdef CONFIG_LITTLEFS_SDMMC_SUPPORT && CONFIG_LITTLEFS_BDL_SUPPORT
+static esp_err_t esp_littlefs_by_bdl_handle(esp_blockdev_handle_t bdl, int *index);
+#elif CONFIG_LITTLEFS_SDMMC_SUPPORT
 static esp_err_t esp_littlefs_by_sdmmc_handle(sdmmc_card_t *handle, int *index);
 #endif
 
@@ -245,7 +247,12 @@ esp_err_t format_from_efs(esp_littlefs_t *efs)
         esp_littlefs_free_fds(efs);
     }
 
-#ifdef CONFIG_LITTLEFS_SDMMC_SUPPORT
+#if CONFIG_LITTLEFS_SDMMC_SUPPORT && CONFIG_LITTLEFS_BDL_SUPPORT
+    if (efs->bdl) {
+        efs->bdl->erase(efs->bdl, 0, efs->bdl->geometry.disk_size);
+        ESP_LOGI(ESP_LITTLEFS_TAG, "Block device layer formatted!");
+    }
+#elif CONFIG_LITTLEFS_SDMMC_SUPPORT
     /* Format the SD card too */
     if (efs->sdcard) {
         esp_err_t ret = sdmmc_full_erase(efs->sdcard);
@@ -264,7 +271,11 @@ esp_err_t format_from_efs(esp_littlefs_t *efs)
         ESP_LOGV(ESP_LITTLEFS_TAG, "Formatting filesystem");
 
         /* Need to write explicit block_count to cfg; but skip if it's the SD card */
-#ifdef CONFIG_LITTLEFS_SDMMC_SUPPORT
+#if CONFIG_LITTLEFS_SDMMC_SUPPORT && CONFIG_LITTLEFS_BDL_SUPPORT
+        if (efs->bdl) {
+            res = lfs_format(efs->fs, &efs->cfg); // TODO: is this correct?
+        } else
+#elif CONFIG_LITTLEFS_SDMMC_SUPPORT
         if (efs->sdcard) {
             res = lfs_format(efs->fs, &efs->cfg);
         } else
@@ -332,7 +343,16 @@ bool esp_littlefs_partition_mounted(const esp_partition_t* partition) {
     return _efs[index]->cache_size > 0;
 }
 
-#ifdef CONFIG_LITTLEFS_SDMMC_SUPPORT
+#if CONFIG_LITTLEFS_SDMMC_SUPPORT && CONFIG_LITTLEFS_BDL_SUPPORT
+bool esp_littlefs_bdl_mounted(esp_blockdev_handle_t bdl)
+{
+    int index;
+    esp_err_t err = esp_littlefs_by_bdl_handle(bdl, &index);
+
+    if(err != ESP_OK) return false;
+    return _efs[index]->cache_size > 0;
+}
+#elif CONFIG_LITTLEFS_SDMMC_SUPPORT
 bool esp_littlefs_sdmmc_mounted(sdmmc_card_t *sdcard)
 {
     int index;
@@ -365,7 +385,19 @@ esp_err_t esp_littlefs_partition_info(const esp_partition_t* partition, size_t *
     return ESP_OK;
 }
 
-#ifdef CONFIG_LITTLEFS_SDMMC_SUPPORT
+#if CONFIG_LITTLEFS_SDMMC_SUPPORT && CONFIG_LITTLEFS_BDL_SUPPORT
+esp_err_t esp_littlefs_bdl_info(esp_blockdev_handle_t bdl, size_t *total_bytes, size_t *used_bytes)
+{
+    int index;
+    esp_err_t err;
+
+    err = esp_littlefs_by_bdl_handle(bdl, &index);
+    if(err != ESP_OK) return err;
+    get_total_and_used_bytes(_efs[index], total_bytes, used_bytes);
+
+    return ESP_OK;
+}
+#elif CONFIG_LITTLEFS_SDMMC_SUPPORT
 esp_err_t esp_littlefs_sdmmc_info(sdmmc_card_t *sdcard, size_t *total_bytes, size_t *used_bytes)
 {
     int index;
@@ -587,7 +619,46 @@ exit:
     return err;
 }
 
-#ifdef CONFIG_LITTLEFS_SDMMC_SUPPORT
+#if CONFIG_LITTLEFS_SDMMC_SUPPORT && CONFIG_LITTLEFS_BDL_SUPPORT
+esp_err_t esp_littlefs_format_bdl(esp_blockdev_handle_t bdl)
+{
+    assert(bdl);
+
+    bool efs_free = false;
+    int index = -1;
+    esp_err_t err;
+
+    ESP_LOGV(ESP_LITTLEFS_TAG, "Formatting BDL device %p", bdl);
+
+    /* Get a context */
+    err = esp_littlefs_by_bdl_handle(bdl, &index);
+
+    if( err != ESP_OK ){
+        /* Create a tmp context */
+        ESP_LOGV(ESP_LITTLEFS_TAG, "Temporarily creating EFS context.");
+        efs_free = true;
+        const esp_vfs_littlefs_conf_t conf = {
+                /* base_name not necessary for initializing */
+                .dont_mount = true,
+                .partition_label = NULL,
+                .partition = NULL,
+                .sdcard = sdcard,
+        };
+
+        err = esp_littlefs_init(&conf, &index);
+        if( err != ESP_OK ) {
+            ESP_LOGE(ESP_LITTLEFS_TAG, "Failed to initialize to format.");
+            goto exit;
+        }
+    }
+
+    err = format_from_efs(_efs[index]);
+
+exit:
+    if(efs_free && index>=0) esp_littlefs_free(&_efs[index]);
+    return err;
+}
+#elif CONFIG_LITTLEFS_SDMMC_SUPPORT
 esp_err_t esp_littlefs_format_sdmmc(sdmmc_card_t *sdcard)
 {
     assert(sdcard);
@@ -827,7 +898,28 @@ static esp_err_t esp_littlefs_by_label(const char* label, int * index){
     return ESP_ERR_NOT_FOUND;
 }
 
-#ifdef CONFIG_LITTLEFS_SDMMC_SUPPORT
+#if CONFIG_LITTLEFS_SDMMC_SUPPORT && CONFIG_LITTLEFS_BDL_SUPPORT
+static esp_err_t esp_littlefs_by_bdl_handle(esp_blockdev_handle_t handle, int *index)
+{
+    if(!handle || !index) return ESP_ERR_INVALID_ARG;
+
+    ESP_LOGV(ESP_LITTLEFS_TAG, "Searching for existing filesystem for BDL handle %p", handle);
+
+    for (int i = 0; i < CONFIG_LITTLEFS_MAX_PARTITIONS; i++) {
+        esp_littlefs_t *p = _efs[i];
+        if (!p) continue;
+        if (!p->bdl) continue;
+        if (p->bdl == handle) {
+            *index = i;
+            ESP_LOGV(ESP_LITTLEFS_TAG, "Found existing filesystem %p at index %d", handle, *index);
+            return ESP_OK;
+        }
+    }
+
+    ESP_LOGV(ESP_LITTLEFS_TAG, "Existing filesystem %p not found", handle);
+    return ESP_ERR_NOT_FOUND;
+}
+#elif CONFIG_LITTLEFS_SDMMC_SUPPORT
 static esp_err_t esp_littlefs_by_sdmmc_handle(sdmmc_card_t *handle, int *index)
 {
     if(!handle || !index) return ESP_ERR_INVALID_ARG;
@@ -912,8 +1004,63 @@ static void esp_littlefs_take_efs_lock(void) {
     xSemaphoreTake(_efs_lock, portMAX_DELAY);
 }
 
+#if CONFIG_LITTLEFS_SDMMC_SUPPORT && CONFIG_LITTLEFS_BDL_SUPPORT
+static esp_err_t esp_littlefs_init_bdl(esp_littlefs_t** efs, esp_blockdev_handle_t bdl, bool read_only)
+{
+    /* Allocate Context */
+    *efs = esp_littlefs_calloc(1, sizeof(esp_littlefs_t));
+    if (*efs == NULL) {
+        ESP_LOGE(ESP_LITTLEFS_TAG, "esp_littlefs could not be malloced");
+        return ESP_ERR_NO_MEM;
+    }
+    (*efs)->sdcard = sdcard;
 
-#ifdef CONFIG_LITTLEFS_SDMMC_SUPPORT
+    { /* LittleFS Configuration */
+        (*efs)->cfg.context = *efs;
+        (*efs)->read_only = read_only;
+
+        // block device operations
+        (*efs)->cfg.read  = littlefs_bdl_read;
+        (*efs)->cfg.prog  = littlefs_bdl_write;
+        (*efs)->cfg.erase = littlefs_bdl_erase;
+        (*efs)->cfg.sync  = littlefs_bdl_sync;
+
+        // block device configuration
+        (*efs)->cfg.read_size = bdl->geometry.read_size;
+        (*efs)->cfg.prog_size = bdl->geometry.write_size;
+        (*efs)->cfg.block_size = bdl->geometry.erase_size;
+        (*efs)->cfg.block_count = 0; // autodetect TODO: maybe put `sdcard->csd.capacity`? However that's not true when using generic partition BDL smaller than the card.
+        (*efs)->cfg.cache_size = MAX(CONFIG_LITTLEFS_CACHE_SIZE, sector_size); // Must not be smaller than SD sector size
+        (*efs)->cfg.lookahead_size = CONFIG_LITTLEFS_LOOKAHEAD_SIZE;
+        (*efs)->cfg.block_cycles = CONFIG_LITTLEFS_BLOCK_CYCLES;
+#if CONFIG_LITTLEFS_MULTIVERSION
+        #if CONFIG_LITTLEFS_DISK_VERSION_MOST_RECENT
+        (*efs)->cfg.disk_version = 0;
+#elif CONFIG_LITTLEFS_DISK_VERSION_2_1
+        (*efs)->cfg.disk_version = 0x00020001;
+#elif CONFIG_LITTLEFS_DISK_VERSION_2_0
+        (*efs)->cfg.disk_version = 0x00020000;
+#else
+#error "CONFIG_LITTLEFS_MULTIVERSION enabled but no or unknown disk version selected!"
+#endif
+#endif
+    }
+
+    (*efs)->lock = xSemaphoreCreateRecursiveMutex();
+    if ((*efs)->lock == NULL) {
+        ESP_LOGE(ESP_LITTLEFS_TAG, "mutex lock could not be created");
+        return ESP_ERR_NO_MEM;
+    }
+
+    (*efs)->fs = esp_littlefs_calloc(1, sizeof(lfs_t));
+    if ((*efs)->fs == NULL) {
+        ESP_LOGE(ESP_LITTLEFS_TAG, "littlefs could not be malloced");
+        return ESP_ERR_NO_MEM;
+    }
+
+    return ESP_OK;
+}
+#elif CONFIG_LITTLEFS_SDMMC_SUPPORT
 static esp_err_t esp_littlefs_init_sdcard(esp_littlefs_t** efs, sdmmc_card_t* sdcard, bool read_only)
 {
     /* Allocate Context */
@@ -1085,7 +1232,7 @@ static esp_err_t esp_littlefs_init(const esp_vfs_littlefs_conf_t* conf, int *ind
             goto exit;
         }
         partition = conf->partition;
-#ifdef CONFIG_LITTLEFS_SDMMC_SUPPORT
+#if CONFIG_LITTLEFS_SDMMC_SUPPORT && !CONFIG_LITTLEFS_BDL_SUPPORT
     } else if (conf->sdcard) {
         ESP_LOGV(ESP_LITTLEFS_TAG, "Using SD card handle %p for LittleFS mount", conf->sdcard);
         err = sdmmc_get_status(conf->sdcard);
@@ -1108,7 +1255,14 @@ static esp_err_t esp_littlefs_init(const esp_vfs_littlefs_conf_t* conf, int *ind
         }
     }
 
-#ifdef CONFIG_LITTLEFS_SDMMC_SUPPORT
+#if CONFIG_LITTLEFS_SDMMC_SUPPORT && CONFIG_LITTLEFS_BDL_SUPPORT
+	if (conf->bdl) {
+        err = esp_littlefs_init_bdl(&efs, conf->bdl, conf->read_only);
+        if(err != ESP_OK) {
+            goto exit;
+        }
+    } else
+#elif CONFIG_LITTLEFS_SDMMC_SUPPORT
 	if (conf->sdcard) {
         err = esp_littlefs_init_sdcard(&efs, conf->sdcard, conf->read_only);
         if(err != ESP_OK) {
@@ -1142,7 +1296,11 @@ static esp_err_t esp_littlefs_init(const esp_vfs_littlefs_conf_t* conf, int *ind
 
         if (conf->format_if_mount_failed && res != LFS_ERR_OK) {
             ESP_LOGW(ESP_LITTLEFS_TAG, "mount failed, %s (%i). formatting...", esp_littlefs_errno(res), res);
-#ifdef CONFIG_LITTLEFS_SDMMC_SUPPORT
+#if CONFIG_LITTLEFS_SDMMC_SUPPORT && CONFIG_LITTLEFS_BDL_SUPPORT
+            if (conf->sdcard) {
+                err = esp_littlefs_format_bdl(conf->bdl);
+            } else
+#elif CONFIG_LITTLEFS_SDMMC_SUPPORT
             if (conf->sdcard) {
                 err = esp_littlefs_format_sdmmc(conf->sdcard);
             } else
@@ -1166,7 +1324,11 @@ static esp_err_t esp_littlefs_init(const esp_vfs_littlefs_conf_t* conf, int *ind
         efs->cache = esp_littlefs_calloc(efs->cache_size, sizeof(*efs->cache));
 
         if(conf->grow_on_mount){
-#ifdef CONFIG_LITTLEFS_SDMMC_SUPPORT
+#if CONFIG_LITTLEFS_SDMMC_SUPPORT && CONFIG_LITTLEFS_BDL_SUPPORT
+            if (efs->sdcard) {
+                res = lfs_fs_grow(efs->fs, efs->bdl->geometry.disk_size / efs->cfg.block_size);
+            } else
+#elif CONFIG_LITTLEFS_SDMMC_SUPPORT
             if (efs->sdcard) {
                 res = lfs_fs_grow(efs->fs, efs->sdcard->csd.capacity);
             } else

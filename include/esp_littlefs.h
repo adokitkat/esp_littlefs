@@ -118,7 +118,18 @@ bool esp_littlefs_mounted(const char* partition_label);
  */
 bool esp_littlefs_partition_mounted(const esp_partition_t* partition);
 
-#ifdef CONFIG_LITTLEFS_SDMMC_SUPPORT
+#if CONFIG_LITTLEFS_SDMMC_SUPPORT && CONFIG_LITTLEFS_BDL_SUPPORT
+/**
+ * Check if littlefs is mounted
+ *
+ * @param bdl  BDL device to check.
+ *
+ * @return
+ *          - true    if mounted
+ *          - false   if not mounted
+ */
+bool esp_littlefs_bdl_mounted(esp_blockdev_handle_t bdl)
+#elif CONFIG_LITTLEFS_SDMMC_SUPPORT
 /**
  * Check if littlefs is mounted
  *
@@ -189,7 +200,20 @@ esp_err_t esp_littlefs_info(const char* partition_label, size_t* total_bytes, si
  */
 esp_err_t esp_littlefs_partition_info(const esp_partition_t* partition, size_t *total_bytes, size_t *used_bytes);
 
-#ifdef CONFIG_LITTLEFS_SDMMC_SUPPORT
+#if CONFIG_LITTLEFS_SDMMC_SUPPORT && CONFIG_LITTLEFS_BDL_SUPPORT
+/**
+ * Get information for littlefs on BDL device
+ *
+ * @param[in] bdl                   BDL device to get info for.
+ * @param[out] total_bytes          Size of the file system
+ * @param[out] used_bytes           Current used bytes in the file system
+ *
+ * @return
+ *          - ESP_OK                  if success
+ *          - ESP_ERR_INVALID_STATE   if not mounted
+ */
+esp_err_t esp_littlefs_bdl_info(esp_blockdev_handle_t bdl, size_t *total_bytes, size_t *used_bytes)
+#elif CONFIG_LITTLEFS_SDMMC_SUPPORT
 /**
  * Get information for littlefs on SD card
  *
